@@ -1,0 +1,149 @@
+-- Лабораторная работа №3.
+-- Многотабличные запросы и аналитические представления.
+
+-- 1. INNER JOIN трёх таблиц: товар, категория и продавец.
+SELECT
+    p.id,
+    p.title,
+    c.name AS category,
+    s.name AS seller,
+    p.price
+FROM products AS p
+INNER JOIN categories AS c ON c.id = p.category_id
+INNER JOIN sellers AS s ON s.id = p.seller_id
+ORDER BY c.name, p.price DESC;
+
+-- 2. LEFT JOIN: товары, у которых пока нет отзывов.
+SELECT
+    p.id,
+    p.title,
+    p.rating
+FROM products AS p
+LEFT JOIN reviews AS r ON r.product_id = p.id
+WHERE r.id IS NULL
+ORDER BY p.id;
+
+-- 3. Группировка: число товаров и средняя цена по категориям.
+SELECT
+    c.id,
+    c.name AS category,
+    COUNT(p.id) AS products_count,
+    ROUND(AVG(p.price), 2) AS average_price
+FROM categories AS c
+LEFT JOIN products AS p ON p.category_id = c.id
+GROUP BY c.id, c.name
+ORDER BY c.id;
+
+-- 4. HAVING: продавцы с выручкой более 2000.
+SELECT
+    s.id,
+    s.name AS seller,
+    SUM(oi.quantity * oi.unit_price) AS revenue
+FROM sellers AS s
+JOIN products AS p ON p.seller_id = s.id
+JOIN order_items AS oi ON oi.product_id = p.id
+JOIN orders AS o ON o.id = oi.order_id
+WHERE o.status = 'paid'
+GROUP BY s.id, s.name
+HAVING SUM(oi.quantity * oi.unit_price) > 2000
+ORDER BY revenue DESC;
+
+-- 5.1. Скалярный подзапрос: товары дороже средней цены.
+SELECT title, price
+FROM products
+WHERE price > (SELECT AVG(price) FROM products)
+ORDER BY price DESC;
+
+-- 5.2. Подзапрос с IN: товары продавцов, у которых были оплаченные заказы.
+SELECT p.title, p.price
+FROM products AS p
+WHERE p.seller_id IN (
+    SELECT DISTINCT p2.seller_id
+    FROM products AS p2
+    JOIN order_items AS oi ON oi.product_id = p2.id
+    JOIN orders AS o ON o.id = oi.order_id
+    WHERE o.status = 'paid'
+)
+ORDER BY p.title;
+
+-- 5.3. Коррелированный подзапрос EXISTS: продавцы с активными товарами.
+SELECT s.id, s.name
+FROM sellers AS s
+WHERE EXISTS (
+    SELECT 1
+    FROM products AS p
+    WHERE p.seller_id = s.id
+      AND p.is_active = TRUE
+)
+ORDER BY s.id;
+
+-- 6.1. CTE: выручка продавцов и их доля в общей выручке.
+WITH seller_revenue AS (
+    SELECT
+        p.seller_id,
+        SUM(oi.quantity * oi.unit_price) AS revenue
+    FROM products AS p
+    JOIN order_items AS oi ON oi.product_id = p.id
+    JOIN orders AS o ON o.id = oi.order_id
+    WHERE o.status = 'paid'
+    GROUP BY p.seller_id
+),
+total_revenue AS (
+    SELECT SUM(revenue) AS total
+    FROM seller_revenue
+)
+SELECT
+    s.name AS seller,
+    sr.revenue,
+    ROUND(100 * sr.revenue / NULLIF(tr.total, 0), 2) AS revenue_share_percent
+FROM seller_revenue AS sr
+JOIN sellers AS s ON s.id = sr.seller_id
+CROSS JOIN total_revenue AS tr
+ORDER BY sr.revenue DESC;
+
+-- 6.2. Рекурсивный CTE: дерево категории «Электроника».
+WITH RECURSIVE category_tree AS (
+    SELECT id, name, parent_id, 0 AS level, name::TEXT AS path
+    FROM categories
+    WHERE id = 1
+
+    UNION ALL
+
+    SELECT c.id, c.name, c.parent_id, ct.level + 1,
+           ct.path || ' -> ' || c.name
+    FROM categories AS c
+    JOIN category_tree AS ct ON c.parent_id = ct.id
+)
+SELECT id, name, parent_id, level, path
+FROM category_tree
+ORDER BY path;
+
+-- 7.1. Представление с выручкой продавцов.
+CREATE OR REPLACE VIEW v_seller_revenue AS
+SELECT
+    s.id AS seller_id,
+    s.name AS seller,
+    COALESCE(SUM(oi.quantity * oi.unit_price)
+             FILTER (WHERE o.status = 'paid'), 0)::NUMERIC(14, 2) AS revenue
+FROM sellers AS s
+LEFT JOIN products AS p ON p.seller_id = s.id
+LEFT JOIN order_items AS oi ON oi.product_id = p.id
+LEFT JOIN orders AS o ON o.id = oi.order_id
+GROUP BY s.id, s.name;
+
+-- 7.2. Представление со статистикой категорий.
+CREATE OR REPLACE VIEW v_category_product_stats AS
+SELECT
+    c.id AS category_id,
+    c.name AS category,
+    COUNT(p.id) AS products_count,
+    ROUND(AVG(p.price), 2) AS average_price,
+    MIN(p.price) AS minimum_price,
+    MAX(p.price) AS maximum_price
+FROM categories AS c
+LEFT JOIN products AS p ON p.category_id = c.id
+GROUP BY c.id, c.name;
+
+-- Демонстрация обращения к представлениям.
+SELECT * FROM v_seller_revenue ORDER BY revenue DESC;
+SELECT * FROM v_category_product_stats ORDER BY category_id;
