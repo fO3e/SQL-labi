@@ -1,0 +1,96 @@
+-- Лабораторная работа 6: JSONB, планы запросов и индексы.
+-- Запускать после 01_schema.sql ... 05_lab.sql в PostgreSQL 15+.
+-- Планы и Execution Time зависят от компьютера и текущего состояния БД.
+
+-- 1. Характеристики разных типов товаров.
+ALTER TABLE products ADD COLUMN IF NOT EXISTS attributes JSONB NOT NULL DEFAULT '{}'::JSONB;
+
+UPDATE products SET attributes = CASE
+    WHEN category_id = 2 THEN jsonb_build_object('type', 'smartphone', 'color', 'black', 'screen_inches', 6.1)
+    WHEN category_id = 3 THEN jsonb_build_object('type', 'laptop', 'color', 'silver', 'ram_gb', 16)
+    WHEN category_id = 5 THEN jsonb_build_object('type', 'kitchen', 'color', 'white', 'power_w', 800)
+    WHEN category_id = 6 THEN jsonb_build_object('type', 'book', 'language', 'ru', 'pages', 320)
+    ELSE '{}'::JSONB
+END;
+
+-- 2. -> возвращает JSONB, ->> возвращает текст. @> проверяет вхождение.
+SELECT id, title, attributes -> 'screen_inches' AS screen_json,
+       attributes ->> 'color' AS color_text
+FROM products WHERE category_id = 2 ORDER BY id;
+
+SELECT id, title FROM products
+WHERE attributes @> '{"type":"smartphone","color":"black"}'::JSONB ORDER BY id;
+
+-- 3. Базовые планы. Индекс по category_id уже создан в 01_schema.sql.
+ANALYZE products;
+ANALYZE orders;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, title, price FROM products
+WHERE category_id = 2 AND price >= 1000 ORDER BY price DESC;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, created_at FROM orders
+WHERE status = 'paid' AND created_at >= DATE '2026-11-20'
+ORDER BY created_at DESC;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, title FROM products
+WHERE attributes @> '{"type":"smartphone"}'::JSONB;
+
+-- 4. Индексы под фильтр, сортировку и частый оплаченный статус.
+CREATE INDEX IF NOT EXISTS idx_products_category_price
+    ON products (category_id, price DESC);
+
+CREATE INDEX IF NOT EXISTS idx_orders_paid_created_at
+    ON orders (created_at DESC) WHERE status = 'paid';
+
+CREATE INDEX IF NOT EXISTS idx_products_attributes_gin
+    ON products USING GIN (attributes);
+
+ANALYZE products;
+ANALYZE orders;
+
+-- 5. Повторить ровно те же запросы и сравнить Scan, Buffers, Execution Time.
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, title, price FROM products
+WHERE category_id = 2 AND price >= 1000 ORDER BY price DESC;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, created_at FROM orders
+WHERE status = 'paid' AND created_at >= DATE '2026-11-20'
+ORDER BY created_at DESC;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, title FROM products
+WHERE attributes @> '{"type":"smartphone"}'::JSONB;
+
+-- Демонстрация применимости GIN даже на маленькой учебной таблице.
+-- Это искусственный план, не показатель реального ускорения.
+BEGIN;
+SET LOCAL enable_seqscan = off;
+
+EXPLAIN (ANALYZE, BUFFERS)
+SELECT id, title FROM products
+WHERE attributes @> '{"type":"smartphone"}'::JSONB;
+
+ROLLBACK;
+
+-- 6. Цена индекса при массовой вставке: две одинаковые временные таблицы.
+-- Сравнить Execution Time двух INSERT ниже. Данные не попадают в products.
+CREATE TEMP TABLE bench_no_index (id INTEGER, category_id INTEGER, price NUMERIC(12,2));
+CREATE TEMP TABLE bench_with_index (id INTEGER, category_id INTEGER, price NUMERIC(12,2));
+CREATE INDEX bench_category_price ON bench_with_index (category_id, price);
+
+EXPLAIN (ANALYZE, BUFFERS)
+INSERT INTO bench_no_index
+SELECT n, n % 6 + 1, (n % 10000)::NUMERIC / 10
+FROM generate_series(1, 50000) AS n;
+
+EXPLAIN (ANALYZE, BUFFERS)
+INSERT INTO bench_with_index
+SELECT n, n % 6 + 1, (n % 10000)::NUMERIC / 10
+FROM generate_series(1, 50000) AS n;
+
+SELECT (SELECT COUNT(*) FROM bench_no_index) AS without_index_rows,
+       (SELECT COUNT(*) FROM bench_with_index) AS with_index_rows;
