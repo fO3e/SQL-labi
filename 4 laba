@@ -1,0 +1,147 @@
+-- Лабораторная работа №4.
+-- Оконные функции и аналитика данных.
+
+-- 1. Рейтинг товаров по цене внутри категории.
+SELECT
+    c.name AS category,
+    p.title,
+    p.price,
+    ROW_NUMBER() OVER w AS row_number_value,
+    RANK() OVER w AS rank_value,
+    DENSE_RANK() OVER w AS dense_rank_value
+FROM products AS p
+JOIN categories AS c ON c.id = p.category_id
+WINDOW w AS (
+    PARTITION BY p.category_id
+    ORDER BY p.price DESC
+)
+ORDER BY c.name, p.price DESC, p.id;
+
+-- 2. Три самых дорогих товара в каждой категории.
+WITH ranked_products AS (
+    SELECT
+        p.id,
+        p.title,
+        p.category_id,
+        p.price,
+        ROW_NUMBER() OVER (
+            PARTITION BY p.category_id
+            ORDER BY p.price DESC, p.id
+        ) AS position_in_category
+    FROM products AS p
+)
+SELECT
+    c.name AS category,
+    rp.title,
+    rp.price,
+    rp.position_in_category
+FROM ranked_products AS rp
+JOIN categories AS c ON c.id = rp.category_id
+WHERE rp.position_in_category <= 3
+ORDER BY c.name, rp.position_in_category;
+
+-- 3. Выручка по дням и нарастающий итог.
+WITH daily_revenue AS (
+    SELECT
+        o.created_at::DATE AS day,
+        SUM(oi.quantity * oi.unit_price) AS revenue
+    FROM orders AS o
+    JOIN order_items AS oi ON oi.order_id = o.id
+    WHERE o.status = 'paid'
+    GROUP BY o.created_at::DATE
+)
+SELECT
+    day,
+    revenue,
+    SUM(revenue) OVER (
+        ORDER BY day
+        ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
+    ) AS running_total
+FROM daily_revenue
+ORDER BY day;
+
+-- 4. Доля выручки продавца в выручке его категории.
+WITH seller_category_revenue AS (
+    SELECT
+        p.category_id,
+        p.seller_id,
+        SUM(oi.quantity * oi.unit_price) AS seller_revenue
+    FROM products AS p
+    JOIN order_items AS oi ON oi.product_id = p.id
+    JOIN orders AS o ON o.id = oi.order_id
+    WHERE o.status = 'paid'
+    GROUP BY p.category_id, p.seller_id
+),
+revenue_with_category_total AS (
+    SELECT
+        scr.*,
+        SUM(scr.seller_revenue) OVER (
+            PARTITION BY scr.category_id
+        ) AS category_revenue
+    FROM seller_category_revenue AS scr
+)
+SELECT
+    c.name AS category,
+    s.name AS seller,
+    rwct.seller_revenue,
+    rwct.category_revenue,
+    ROUND(
+        100 * rwct.seller_revenue / NULLIF(rwct.category_revenue, 0),
+        2
+    ) AS share_percent
+FROM revenue_with_category_total AS rwct
+JOIN categories AS c ON c.id = rwct.category_id
+JOIN sellers AS s ON s.id = rwct.seller_id
+ORDER BY c.name, rwct.seller_revenue DESC;
+
+-- 5. LAG и LEAD: сравнение выручки соседних дней.
+WITH daily_revenue AS (
+    SELECT
+        o.created_at::DATE AS day,
+        SUM(oi.quantity * oi.unit_price) AS revenue
+    FROM orders AS o
+    JOIN order_items AS oi ON oi.order_id = o.id
+    WHERE o.status = 'paid'
+    GROUP BY o.created_at::DATE
+),
+revenue_with_neighbors AS (
+    SELECT
+        day,
+        revenue,
+        LAG(revenue) OVER (ORDER BY day) AS previous_day_revenue,
+        LEAD(revenue) OVER (ORDER BY day) AS next_day_revenue
+    FROM daily_revenue
+)
+SELECT
+    day,
+    revenue,
+    previous_day_revenue,
+    revenue - previous_day_revenue AS growth_from_previous_day,
+    next_day_revenue
+FROM revenue_with_neighbors
+ORDER BY day;
+
+-- 6. Одна задача двумя способами.
+-- GROUP BY возвращает одну строку на категорию и теряет отдельные товары.
+SELECT
+    c.name AS category,
+    ROUND(AVG(p.price), 2) AS average_price
+FROM products AS p
+JOIN categories AS c ON c.id = p.category_id
+GROUP BY c.id, c.name
+ORDER BY c.name;
+
+-- Оконная функция сохраняет каждый товар и добавляет среднюю цену категории.
+SELECT
+    c.name AS category,
+    p.title,
+    p.price,
+    ROUND(AVG(p.price) OVER (PARTITION BY p.category_id), 2)
+        AS category_average_price,
+    ROUND(
+        p.price - AVG(p.price) OVER (PARTITION BY p.category_id),
+        2
+    ) AS difference_from_average
+FROM products AS p
+JOIN categories AS c ON c.id = p.category_id
+ORDER BY c.name, p.price DESC;
